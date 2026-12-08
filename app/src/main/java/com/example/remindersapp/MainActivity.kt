@@ -27,6 +27,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val sharedViewModel: ReminderViewModel = viewModel()
             val prefs by sharedViewModel.userPreferences.collectAsState()
+            val currentUser by sharedViewModel.currentUser.collectAsState()
 
             val colorScheme = if (prefs.isDarkTheme) darkColorScheme() else lightColorScheme()
 
@@ -35,7 +36,11 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    RemindersAppNavigation(sharedViewModel)
+                    if (currentUser == null) {
+                        AuthScreen(sharedViewModel)
+                    } else {
+                        RemindersAppNavigation(sharedViewModel)
+                    }
                 }
             }
         }

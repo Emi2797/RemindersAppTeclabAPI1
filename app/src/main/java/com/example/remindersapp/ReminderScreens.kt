@@ -11,8 +11,86 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+@Composable
+fun AuthScreen(viewModel: ReminderViewModel) {
+    val authState by viewModel.authUiState.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = if (authState.isRegisterMode) "Crear Cuenta" else "Iniciar Sesión",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "RemindersApp — Nube y Offline-First",
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color.Gray,
+            modifier = Modifier.padding(bottom = 24.dp)
+        )
+
+        OutlinedTextField(
+            value = authState.email,
+            onValueChange = { viewModel.onEmailChanged(it) },
+            label = { Text("Correo electrónico") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        OutlinedTextField(
+            value = authState.password,
+            onValueChange = { viewModel.onPasswordChanged(it) },
+            label = { Text("Contraseña (mín. 6 caracteres)") },
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+
+        authState.errorMessage?.let { error ->
+            Text(
+                text = error,
+                color = MaterialTheme.colorScheme.error,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Button(
+            onClick = { viewModel.submitAuth() },
+            enabled = !authState.isLoading,
+            modifier = Modifier.fillMaxWidth().height(50.dp)
+        ) {
+            if (authState.isLoading) {
+                CircularProgressIndicator(modifier = Modifier.size(22.dp), color = MaterialTheme.colorScheme.onPrimary)
+            } else {
+                Text(if (authState.isRegisterMode) "Registrarme" else "Ingresar")
+            }
+        }
+
+        TextButton(
+            onClick = { viewModel.toggleAuthMode() },
+            modifier = Modifier.padding(top = 8.dp)
+        ) {
+            Text(
+                if (authState.isRegisterMode) "¿Ya tenés cuenta? Iniciá sesión"
+                else "¿No tenés cuenta? Registrate aquí"
+            )
+        }
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -25,14 +103,23 @@ fun ReminderListScreen(
     val prefs by viewModel.userPreferences.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
     val syncMessage by viewModel.syncMessage.collectAsState()
+    val currentUser by viewModel.currentUser.collectAsState()
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Recordatorios Local-First", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+                title = {
+                    Column {
+                        Text("Mis Recordatorios", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                        Text(currentUser?.email ?: "", fontSize = 11.sp)
+                    }
+                },
                 actions = {
                     TextButton(onClick = { viewModel.syncNow() }, enabled = !isSyncing) {
-                        Text(if (isSyncing) "Sinc..." else "↻ Sync", fontWeight = FontWeight.Bold)
+                        Text(if (isSyncing) "..." else "↻ Sync", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    TextButton(onClick = { viewModel.logout() }) {
+                        Text("Salir", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -51,7 +138,6 @@ fun ReminderListScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            // Panel de Preferencias Persistentes (DataStore - Consigna 1)
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -108,7 +194,6 @@ fun ReminderListScreen(
                 }
             }
 
-            // Aviso de estado de red / sincronización (Consigna 4)
             syncMessage?.let { msg ->
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
@@ -130,11 +215,10 @@ fun ReminderListScreen(
                 }
             }
 
-            // Listado desde Room (Única fuente de verdad - Consigna 2)
             when (val state = uiState) {
-                is ListUiState.Loading -> LoadingView("Cargando base local...")
+                is ListUiState.Loading -> LoadingView("Cargando recordatorios...")
                 is ListUiState.Empty -> EmptyOrErrorView(
-                    message = "No hay recordatorios visibles con los filtros actuales.",
+                    message = "No tenés recordatorios en esta cuenta todavía.",
                     buttonText = "Crear recordatorio",
                     onActionClick = onCrearRecordatorio
                 )
@@ -163,7 +247,6 @@ fun ReminderListScreen(
         }
     }
 }
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReminderCreateScreen(
@@ -174,7 +257,6 @@ fun ReminderCreateScreen(
     val uiState by viewModel.createUiState.collectAsState()
     val isTitleInvalid = uiState.title.isNotEmpty() && uiState.title.trim().length < 4
     val isDescInvalid = uiState.description.length > 200
-
     Scaffold(
         topBar = {
             TopAppBar(
@@ -208,7 +290,6 @@ fun ReminderCreateScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
-
             OutlinedTextField(
                 value = uiState.description,
                 onValueChange = { viewModel.onDescriptionChanged(it) },
@@ -218,13 +299,12 @@ fun ReminderCreateScreen(
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 3
             )
-
             Text("Categoría *", fontWeight = FontWeight.SemiBold)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OfflineFirstReminderRepository.categories.forEach { category ->
+                FirebaseOfflineFirstRepository.categories.forEach { category ->
                     FilterChip(
                         selected = uiState.category == category,
                         onClick = { viewModel.onCategoryChanged(category) },
@@ -232,7 +312,6 @@ fun ReminderCreateScreen(
                     )
                 }
             }
-
             Text("Prioridad *", fontWeight = FontWeight.SemiBold)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -283,7 +362,7 @@ fun ReminderDetailScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Detalle (Room)") },
+                title = { Text("Detalle del Recordatorio") },
                 navigationIcon = {
                     IconButton(onClick = onVolver) {
                         Text("←", fontSize = 22.sp, fontWeight = FontWeight.Bold)
@@ -299,7 +378,7 @@ fun ReminderDetailScreen(
                 .padding(16.dp)
         ) {
             when (val state = uiState) {
-                is DetailUiState.Loading -> LoadingView("Consultando Room...")
+                is DetailUiState.Loading -> LoadingView("Consultando...")
                 is DetailUiState.Error -> EmptyOrErrorView(
                     message = state.message,
                     buttonText = "Volver",
@@ -344,7 +423,6 @@ fun ReminderDetailScreen(
                                 Text(statusText, fontWeight = FontWeight.Bold)
                             }
                             Spacer(modifier = Modifier.height(16.dp))
-// Botones CRUD directos sobre Room (Consigna 2)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)

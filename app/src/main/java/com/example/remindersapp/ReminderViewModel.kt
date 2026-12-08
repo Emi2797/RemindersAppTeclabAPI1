@@ -3,16 +3,38 @@ package com.example.remindersapp
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
+data class AuthUiState(
+    val email: String = "",
+    val password: String = "",
+    val isRegisterMode: Boolean = false,
+    val isLoading: Boolean = false,
+    val errorMessage: String? = null
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
 class ReminderViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = AppDatabase.getDatabase(application)
-    private val repository: ReminderRepository = OfflineFirstReminderRepository(database.reminderDao())
+    private val repository: ReminderRepository = FirebaseOfflineFirstRepository(database.reminderDao())
+    private val authRepository: AuthRepository = FirebaseAuthRepository()
     private val prefsManager = UserPreferencesManager(application)
 
-    // Preferencias persistentes (DataStore)
+    // Sesión persistente de Firebase Auth
+    val currentUser: StateFlow<FirebaseUser?> = authRepository.authStateFlow
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = authRepository.currentUser
+        )
+
+    private val _authUiState = MutableStateFlow(AuthUiState())
+    val authUiState: StateFlow<AuthUiState> = _authUiState.asStateFlow()
+
     val userPreferences: StateFlow<UserPreferences> = prefsManager.userPreferencesFlow
         .stateIn(
             scope = viewModelScope,
@@ -20,30 +42,26 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
             initialValue = UserPreferences()
         )
 
-    // Estado de sincronización / mensajes de red
     private val _syncMessage = MutableStateFlow<String?>(null)
     val syncMessage: StateFlow<String?> = _syncMessage.asStateFlow()
 
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
-    // Combina la fuente única de verdad (Room) con las preferencias (DataStore)
+    // Aislamiento automático por UID: si cambia de usuario, cambia la consulta de Room
     val listUiState: StateFlow<ListUiState> = combine(
-        repository.remindersFlow,
+        currentUser.flatMapLatest { user ->
+            if (user == null) flowOf(emptyList())
+            else repository.getRemindersFlow(user.uid)
+        },
         userPreferences
     ) { reminders, prefs ->
-        val filtered = if (prefs.showCompleted) {
-            reminders
-        } else {
-            reminders.filter { it.status is ReminderStatus.Pending }
-        }
-
+        val filtered = if (prefs.showCompleted) reminders else reminders.filter { it.status is ReminderStatus.Pending }
         val sorted = when (prefs.sortOrder) {
             SortOrder.BY_ID -> filtered.sortedByDescending { it.id }
             SortOrder.BY_PRIORITY -> filtered.sortedBy { it.priority.ordinal }
             SortOrder.BY_TITLE -> filtered.sortedBy { it.title.lowercase() }
         }
-
         if (sorted.isEmpty()) ListUiState.Empty else ListUiState.Success(sorted)
     }.stateIn(
         scope = viewModelScope,
@@ -51,27 +69,69 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
         initialValue = ListUiState.Loading
     )
 
-    // Estado del formulario de creación
     private val _createUiState = MutableStateFlow(CreateUiState())
     val createUiState: StateFlow<CreateUiState> = _createUiState.asStateFlow()
 
-    // Estado del detalle
     private val _detailUiState = MutableStateFlow<DetailUiState>(DetailUiState.Loading)
     val detailUiState: StateFlow<DetailUiState> = _detailUiState.asStateFlow()
 
     init {
-        syncNow()
+        viewModelScope.launch {
+            currentUser.collect { user ->
+                if (user != null) syncNow()
+            }
+        }
     }
 
-    // --- SINCRONIZACIÓN REMOTA ---
+    // --- AUTENTICACIÓN ---
+    fun onEmailChanged(email: String) {
+        _authUiState.update { it.copy(email = email, errorMessage = null) }
+    }
+
+    fun onPasswordChanged(password: String) {
+        _authUiState.update { it.copy(password = password, errorMessage = null) }
+    }
+
+    fun toggleAuthMode() {
+        _authUiState.update { it.copy(isRegisterMode = !it.isRegisterMode, errorMessage = null) }
+    }
+
+    fun submitAuth() {
+        val state = _authUiState.value
+        if (state.email.isBlank() || state.password.length < 6) {
+            _authUiState.update { it.copy(errorMessage = "Ingresá un correo válido y contraseña de al menos 6 caracteres.") }
+            return
+        }
+        viewModelScope.launch {
+            _authUiState.update { it.copy(isLoading = true, errorMessage = null) }
+            val result = if (state.isRegisterMode) {
+                authRepository.register(state.email, state.password)
+            } else {
+                authRepository.login(state.email, state.password)
+            }
+            _authUiState.update { it.copy(isLoading = false) }
+            result.onSuccess {
+                _authUiState.value = AuthUiState()
+            }.onFailure { err ->
+                _authUiState.update { it.copy(errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun logout() {
+        authRepository.logout()
+        _syncMessage.value = null
+    }
+
+    // --- SINCRONIZACIÓN CON FIRESTORE ---
     fun syncNow() {
+        val uid = currentUser.value?.uid ?: return
         viewModelScope.launch {
             _isSyncing.value = true
-            _syncMessage.value = null
-            val result = repository.syncWithRemote()
+            val result = repository.syncWithFirestore(uid)
             _isSyncing.value = false
-            result.onSuccess { msg -> _syncMessage.value = msg }
-                .onFailure { err -> _syncMessage.value = err.message }
+            result.onSuccess { _syncMessage.value = it }
+                .onFailure { _syncMessage.value = it.message }
         }
     }
 
@@ -79,7 +139,7 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
         _syncMessage.value = null
     }
 
-    // --- PREFERENCIAS (DATASTORE) ---
+    // --- PREFERENCIAS DATASTORE ---
     fun toggleDarkTheme(isDark: Boolean) {
         viewModelScope.launch { prefsManager.updateDarkTheme(isDark) }
     }
@@ -92,16 +152,17 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { prefsManager.updateSortOrder(order) }
     }
 
-    // --- ACCIONES CRUD EN ROOM ---
+    // --- CRUD ---
     fun toggleReminderCompleted(id: Int) {
-        viewModelScope.launch { repository.toggleCompleted(id) }
+        val uid = currentUser.value?.uid ?: return
+        viewModelScope.launch { repository.toggleCompleted(id, uid) }
     }
 
     fun deleteReminder(id: Int) {
-        viewModelScope.launch { repository.deleteReminder(id) }
+        val uid = currentUser.value?.uid ?: return
+        viewModelScope.launch { repository.deleteReminder(id, uid) }
     }
 
-    // --- FORMULARIO ---
     fun onTitleChanged(newTitle: String) {
         _createUiState.update { it.copy(title = newTitle, titleError = null) }
     }
@@ -122,11 +183,12 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
         val current = _createUiState.value
         return current.title.trim().length >= 4 &&
                 current.description.length <= 200 &&
-                OfflineFirstReminderRepository.categories.contains(current.category) &&
+                FirebaseOfflineFirstRepository.categories.contains(current.category) &&
                 current.priority != null
     }
 
     fun saveNewReminder(onSuccessNavigation: () -> Unit) {
+        val uid = currentUser.value?.uid ?: return
         if (!isFormValid()) return
 
         viewModelScope.launch {
@@ -140,7 +202,7 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
                 status = ReminderStatus.Pending,
                 description = current.description.trim().ifEmpty { null }
             )
-            repository.saveReminder(newReminder)
+            repository.saveReminder(newReminder, uid)
             _createUiState.value = CreateUiState()
             onSuccessNavigation()
         }
@@ -150,15 +212,15 @@ class ReminderViewModel(application: Application) : AndroidViewModel(application
         _createUiState.value = CreateUiState()
     }
 
-    // --- DETALLE ---
     fun loadReminderDetail(id: Int) {
+        val uid = currentUser.value?.uid ?: return
         viewModelScope.launch {
             _detailUiState.value = DetailUiState.Loading
-            val reminder = repository.getReminderById(id)
+            val reminder = repository.getReminderById(id, uid)
             if (reminder != null) {
                 _detailUiState.value = DetailUiState.Success(reminder)
             } else {
-                _detailUiState.value = DetailUiState.Error("No se encontró el recordatorio en la base local.")
+                _detailUiState.value = DetailUiState.Error("No se encontró el recordatorio para este usuario.")
             }
         }
     }

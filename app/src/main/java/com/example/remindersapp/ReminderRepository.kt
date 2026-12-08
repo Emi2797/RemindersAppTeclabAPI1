@@ -1,13 +1,14 @@
 package com.example.remindersapp
 
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Source
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.IOException
-import java.net.SocketTimeoutException
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeout
 
-// --- FUNCIONES DE MAPEO EXPLÍCITAS (Consigna 3) ---
 fun ReminderEntity.toDomain(): Reminder {
     return Reminder(
         id = this.id,
@@ -19,52 +20,40 @@ fun ReminderEntity.toDomain(): Reminder {
     )
 }
 
-fun ReminderDto.toEntity(): ReminderEntity {
-    return ReminderEntity(
-        remoteId = this.id,
-        title = this.title,
-        description = "Sincronizado desde servidor remoto",
-        category = "Trabajo",
-        priority = Priority.MEDIUM.name,
-        isCompleted = this.completed,
-        syncStatus = SyncStatus.SYNCED.name
-    )
-}
-
-// --- INTERFAZ Y REPOSITORIO LOCAL-FIRST ---
 interface ReminderRepository {
-    val remindersFlow: Flow<List<Reminder>>
-    suspend fun getReminderById(id: Int): Reminder?
-    suspend fun saveReminder(reminder: Reminder)
-    suspend fun toggleCompleted(id: Int)
-    suspend fun deleteReminder(id: Int)
-    suspend fun syncWithRemote(): Result<String>
+    fun getRemindersFlow(userId: String): Flow<List<Reminder>>
+    suspend fun getReminderById(id: Int, userId: String): Reminder?
+    suspend fun saveReminder(reminder: Reminder, userId: String)
+    suspend fun toggleCompleted(id: Int, userId: String)
+    suspend fun deleteReminder(id: Int, userId: String)
+    suspend fun syncWithFirestore(userId: String): Result<String>
 }
 
-class OfflineFirstReminderRepository(
+class FirebaseOfflineFirstRepository(
     private val dao: ReminderDao,
-    private val api: ReminderApiService = RetrofitClient.apiService
+    private val firestore: FirebaseFirestore = FirebaseFirestore.getInstance()
 ) : ReminderRepository {
 
     companion object {
         val categories = listOf("Trabajo", "Personal", "Estudios", "Salud")
     }
 
-    // Mutex evita que dos eventos disparen sincronización simultánea y dupliquen registros
     private val syncMutex = Mutex()
 
-    // Room es la ÚNICA fuente de verdad para la interfaz (Consigna 2 y 3)
-    override val remindersFlow: Flow<List<Reminder>> = dao.getAllRemindersFlow().map { entities ->
-        entities.map { it.toDomain() }
+    private fun userRemindersCollection(userId: String) =
+        firestore.collection("users").document(userId).collection("reminders")
+
+    override fun getRemindersFlow(userId: String): Flow<List<Reminder>> {
+        return dao.getRemindersByUserFlow(userId).map { list -> list.map { it.toDomain() } }
     }
 
-    override suspend fun getReminderById(id: Int): Reminder? {
-        return dao.getReminderById(id)?.toDomain()
+    override suspend fun getReminderById(id: Int, userId: String): Reminder? {
+        return dao.getReminderById(id, userId)?.toDomain()
     }
 
-    override suspend fun saveReminder(reminder: Reminder) {
-        // 1. Se guarda primero localmente como pendiente de sincronización (Local-First)
+    override suspend fun saveReminder(reminder: Reminder, userId: String) {
         val entity = ReminderEntity(
+            userId = userId,
             title = reminder.title,
             description = reminder.description,
             category = reminder.category,
@@ -73,90 +62,91 @@ class OfflineFirstReminderRepository(
             syncStatus = SyncStatus.PENDING_CREATE.name
         )
         dao.insertReminder(entity)
-
-        // 2. Intenta sincronizar en segundo plano si hay red
-        syncWithRemote()
+        syncWithFirestore(userId)
     }
 
-    override suspend fun toggleCompleted(id: Int) {
-        val current = dao.getReminderById(id) ?: return
+    override suspend fun toggleCompleted(id: Int, userId: String) {
+        val current = dao.getReminderById(id, userId) ?: return
         val updated = current.copy(
             isCompleted = !current.isCompleted,
             syncStatus = if (current.remoteId != null) SyncStatus.PENDING_UPDATE.name else SyncStatus.PENDING_CREATE.name
         )
         dao.updateReminder(updated)
-        syncWithRemote()
+        syncWithFirestore(userId)
     }
 
-    override suspend fun deleteReminder(id: Int) {
-        val current = dao.getReminderById(id) ?: return
+    override suspend fun deleteReminder(id: Int, userId: String) {
+        val current = dao.getReminderById(id, userId) ?: return
         if (current.remoteId == null) {
-            // Si nunca llegó al servidor, se borra directo de Room
             dao.deleteReminder(current)
         } else {
-            // Se marca para borrado remoto
             dao.updateReminder(current.copy(syncStatus = SyncStatus.PENDING_DELETE.name))
-            syncWithRemote()
+            syncWithFirestore(userId)
         }
     }
 
-    override suspend fun syncWithRemote(): Result<String> = syncMutex.withLock {
+    override suspend fun syncWithFirestore(userId: String): Result<String> = syncMutex.withLock {
         return try {
-            // 1. Subir cambios locales pendientes (Push)
-            val unsynced = dao.getUnsyncedReminders()
-            for (item in unsynced) {
-                when (item.syncStatus) {
-                    SyncStatus.PENDING_CREATE.name -> {
-                        val response = api.createRemoteReminder(
-                            ReminderDto(id = null, title = item.title, completed = item.isCompleted)
-                        )
-                        if (response.isSuccessful) {
-                            val serverId = response.body()?.id ?: (1000 + item.id)
-                            dao.updateReminder(item.copy(remoteId = serverId, syncStatus = SyncStatus.SYNCED.name))
+            withTimeout(4000L) {
+                val collection = userRemindersCollection(userId)
+
+                val unsynced = dao.getUnsyncedReminders(userId)
+                for (item in unsynced) {
+                    when (item.syncStatus) {
+                        SyncStatus.PENDING_CREATE.name -> {
+                            val docRef = collection.document()
+                            val data = hashMapOf(
+                                "title" to item.title,
+                                "description" to (item.description ?: ""),
+                                "category" to item.category,
+                                "priority" to item.priority,
+                                "isCompleted" to item.isCompleted,
+                                "createdAt" to item.createdAt
+                            )
+                            docRef.set(data).await()
+                            dao.updateReminder(item.copy(remoteId = docRef.id, syncStatus = SyncStatus.SYNCED.name))
                         }
-                    }
-                    SyncStatus.PENDING_UPDATE.name -> {
-                        val rId = item.remoteId ?: continue
-                        val response = api.updateRemoteReminder(
-                            rId, ReminderDto(id = rId, title = item.title, completed = item.isCompleted)
-                        )
-                        if (response.isSuccessful) {
+                        SyncStatus.PENDING_UPDATE.name -> {
+                            val rId = item.remoteId ?: continue
+                            collection.document(rId).update(
+                                mapOf(
+                                    "title" to item.title,
+                                    "description" to (item.description ?: ""),
+                                    "isCompleted" to item.isCompleted
+                                )
+                            ).await()
                             dao.updateReminder(item.copy(syncStatus = SyncStatus.SYNCED.name))
                         }
-                    }
-                    SyncStatus.PENDING_DELETE.name -> {
-                        dao.deleteReminder(item)
+                        SyncStatus.PENDING_DELETE.name -> {
+                            val rId = item.remoteId
+                            if (rId != null) collection.document(rId).delete().await()
+                            dao.deleteReminder(item)
+                        }
                     }
                 }
-            }
 
-            // 2. Descargar novedades del servidor sin duplicar (Pull)
-            val remoteResponse = api.fetchRemoteReminders()
-            if (remoteResponse.isSuccessful) {
-                val remoteList = remoteResponse.body() ?: emptyList()
-                for (dto in remoteList) {
-                    val rId = dto.id ?: continue
-                    val existing = dao.getReminderByRemoteId(rId)
+                val snapshot = collection.get(Source.SERVER).await()
+                for (doc in snapshot.documents) {
+                    val existing = dao.getReminderByRemoteId(doc.id, userId)
                     if (existing == null) {
-                        dao.insertReminder(dto.toEntity())
+                        val entity = ReminderEntity(
+                            userId = userId,
+                            remoteId = doc.id,
+                            title = doc.getString("title") ?: "Sin título",
+                            description = doc.getString("description")?.ifEmpty { null },
+                            category = doc.getString("category") ?: "Personal",
+                            priority = doc.getString("priority") ?: Priority.MEDIUM.name,
+                            isCompleted = doc.getBoolean("isCompleted") ?: false,
+                            createdAt = doc.getLong("createdAt") ?: System.currentTimeMillis(),
+                            syncStatus = SyncStatus.SYNCED.name
+                        )
+                        dao.insertReminder(entity)
                     }
                 }
-                Result.success("Sincronización completada correctamente")
-            } else {
-                // Manejo controlado de códigos HTTP (Consigna 4)
-                val errorMsg = when (remoteResponse.code()) {
-                    400, 404 -> "Solicitud inválida o recurso no encontrado (${remoteResponse.code()})"
-                    in 500..599 -> "Error interno del servidor remoto (${remoteResponse.code()})"
-                    else -> "Error HTTP inesperado: ${remoteResponse.code()}"
-                }
-                Result.failure(Exception(errorMsg))
             }
-        } catch (e: SocketTimeoutException) {
-            Result.failure(Exception("Tiempo de espera agotado (Timeout). Trabajando en modo offline."))
-        } catch (e: IOException) {
-            Result.failure(Exception("Sin conexión a internet. Los cambios quedaron guardados localmente."))
+            Result.success("Sincronizado con Cloud Firestore")
         } catch (e: Exception) {
-            Result.failure(Exception("Error inesperado al sincronizar: ${e.localizedMessage}"))
+            Result.failure(Exception("Modo Offline activo: cambios guardados localmente"))
         }
     }
 }

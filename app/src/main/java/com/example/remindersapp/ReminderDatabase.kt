@@ -4,13 +4,13 @@ import android.content.Context
 import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 
-// Estado de sincronización para estrategia Local-First (Consigna 3)
 enum class SyncStatus { SYNCED, PENDING_CREATE, PENDING_UPDATE, PENDING_DELETE }
 
 @Entity(tableName = "reminders")
 data class ReminderEntity(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
-    val remoteId: Int? = null, // Evita duplicados al sincronizar con el servidor
+    val userId: String, // Aislamiento de datos por cuenta autenticada
+    val remoteId: String? = null, // ID del documento en Firestore
     val title: String,
     val description: String?,
     val category: String,
@@ -22,20 +22,17 @@ data class ReminderEntity(
 
 @Dao
 interface ReminderDao {
-    @Query("SELECT * FROM reminders WHERE syncStatus != 'PENDING_DELETE' ORDER BY id DESC")
-    fun getAllRemindersFlow(): Flow<List<ReminderEntity>>
+    @Query("SELECT * FROM reminders WHERE userId = :userId AND syncStatus != 'PENDING_DELETE' ORDER BY id DESC")
+    fun getRemindersByUserFlow(userId: String): Flow<List<ReminderEntity>>
 
-    @Query("SELECT * FROM reminders WHERE id = :id")
-    suspend fun getReminderById(id: Int): ReminderEntity?
+    @Query("SELECT * FROM reminders WHERE id = :id AND userId = :userId")
+    suspend fun getReminderById(id: Int, userId: String): ReminderEntity?
 
-    @Query("SELECT * FROM reminders WHERE remoteId = :remoteId LIMIT 1")
-    suspend fun getReminderByRemoteId(remoteId: Int): ReminderEntity?
+    @Query("SELECT * FROM reminders WHERE remoteId = :remoteId AND userId = :userId LIMIT 1")
+    suspend fun getReminderByRemoteId(remoteId: String, userId: String): ReminderEntity?
 
-    @Query("SELECT * FROM reminders WHERE isCompleted = 0 AND syncStatus != 'PENDING_DELETE'")
-    fun getPendingRemindersFlow(): Flow<List<ReminderEntity>>
-
-    @Query("SELECT * FROM reminders WHERE syncStatus != 'SYNCED'")
-    suspend fun getUnsyncedReminders(): List<ReminderEntity>
+    @Query("SELECT * FROM reminders WHERE userId = :userId AND syncStatus != 'SYNCED'")
+    suspend fun getUnsyncedReminders(userId: String): List<ReminderEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReminder(reminder: ReminderEntity): Long
@@ -47,7 +44,7 @@ interface ReminderDao {
     suspend fun deleteReminder(reminder: ReminderEntity)
 }
 
-@Database(entities = [ReminderEntity::class], version = 1, exportSchema = false)
+@Database(entities = [ReminderEntity::class], version = 2, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun reminderDao(): ReminderDao
 
@@ -61,7 +58,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "reminders_local_database"
-                ).build()
+                )
+                    .fallbackToDestructiveMigration()
+                    .build()
                 INSTANCE = instance
                 instance
             }
